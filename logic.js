@@ -1,97 +1,282 @@
-const fs = require('fs');
-const path = require('path');
-const { coinmateApiCall, logMessage, getHistory, addToHistory, getCurrentPrices } = require('./helpers');
+const helpers = require('./helpers');
+const pricing = require('./pricing');
+const { logMessage } = helpers;
+
+// DRY_RUN=1 → bot počítá a loguje, ale nezadává ani neruší žádné objednávky a nic nezapisuje do historie.
+const isDryRun = () => process.env.DRY_RUN === '1';
 
 // ⚙️ NASTAVENÍ PŘESNOSTI PRO JEDNOTLIVÉ PÁRY
 // Pokud tu pár není, použije se default (Price: 2, Amount: 4)
 const PAIR_SETTINGS = {
-    'BTC_CZK': { price: 0, amount: 8 },  // BTC: Cena bez haléřů, Množství hodně desetinných
-    'ETH_CZK': { price: 0, amount: 8 },  // ETH: Podobně jako BTC
-    'SOL_CZK': { price: 2, amount: 4 },  // SOL: Cena s haléři, Množství na 4 místa
+    'BTC_CZK': { price: 0, amount: 8 },
+    'ETH_CZK': { price: 0, amount: 8 },
+    'SOL_CZK': { price: 2, amount: 4 },
     'LTC_CZK': { price: 2, amount: 8 },
     'XRP_CZK': { price: 4, amount: 2 },
     'ADA_CZK': { price: 4, amount: 2 }
 };
 
+const EPSILON = 1e-9;
+const round2 = (n) => Math.round(n * 100) / 100;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// =========================================================
+// 🛒 NÁKUP (runHour:00)
+// =========================================================
+
 async function runBuy(strat) {
-    const delay = Math.floor(Math.random() * 5000);
-    await new Promise(r => setTimeout(r, delay));
+    await sleep(Math.floor(Math.random() * 5000));
 
     const pair = strat.pair;
-    logMessage(`🚀 Spouštím nákupní strategii pro ${pair}`, "STRAT");
+    logMessage(`🚀 Spouštím nákupní strategii pro ${pair}${isDryRun() ? ' (DRY RUN)' : ''}`, "STRAT");
+
+    if (strat.minOrder && Number(strat.amount) < strat.minOrder) {
+        logMessage(`⚠️ [${pair}] Částka ${strat.amount} je pod obvyklým minimem burzy (${strat.minOrder}). Objednávka může selhat.`, "WARN");
+    }
 
     try {
-        const ticker = await coinmateApiCall('ticker', { currencyPair: pair });
-        
+        const ticker = await helpers.coinmateApiCall('ticker', { currencyPair: pair });
         if (!ticker) {
             logMessage(`❌ Chyba: Burza nevrátila Ticker (aktuální cenu) pro ${pair}. Končím.`, "ERROR");
             return;
         }
-        
+
         const currentPrice = Number(ticker.last);
-        const referencePrice = await getMarketAverage(pair, strat.settings);
-        
+        const referencePrice = await getMarketAverage(strat);
         if (!referencePrice) {
             logMessage(`❌ Chyba: Nepodařilo se určit referenční cenu pro ${pair}. Končím.`, "ERROR");
             return;
         }
 
-        const dip = strat.settings.dipPercentage || 0.02; 
+        const dip = strat.settings?.dipPercentage || 0.02;
         const targetPrice = referencePrice * (1 - dip);
 
         logMessage(`[${pair}] 📊 Ref. cena: ${Math.round(referencePrice)}, Cíl (-${dip*100}%): ${Math.round(targetPrice)}, Aktuálně: ${Math.round(currentPrice)}`, "MATH");
 
         if (currentPrice <= targetPrice) {
             logMessage(`🔥 [${pair}] Cena je super! Kupuji hned.`, "TRADE");
-            await placeOrder(strat, currentPrice, "market", currentPrice); 
+            await placeLimitOrder(strat, currentPrice, "market", currentPrice);
         } else {
             logMessage(`⏳ [${pair}] Cena je vysoko (Cíl: ${Math.round(targetPrice)}). Nastavuji Limitku.`, "TRADE");
-            await placeOrder(strat, targetPrice, "limit", currentPrice);
+            await placeLimitOrder(strat, targetPrice, "limit", currentPrice);
         }
-
     } catch (error) {
         logMessage(`💥 Kritická chyba ve funkci runBuy (${pair}): ${error.message}`, "ERROR");
         console.error(error);
     }
 }
 
+// =========================================================
+// 🕵️ KONTROLA (5 minut před dalším nákupem)
+// =========================================================
+// Ruší POUZE objednávky, které zadal bot (podle orderId v historii) a patří této strategii.
+// Cizí objednávky (ruční, Štosuj.cz, …) nechává být.
+// Když se limitka mezitím částečně vyplnila, dokupuje jen zbytek.
+
 async function runCheck(strat) {
-    await new Promise(r => setTimeout(r, Math.random() * 3000));
+    await sleep(Math.random() * 3000);
     logMessage(`🕵️ Kontrola nevyřízených objednávek pro ${strat.pair}...`, "SYSTEM");
-    
+
     try {
-        const openOrders = await coinmateApiCall('openOrders', { currencyPair: strat.pair });
-        let deletedBotOrders = 0;
-        
-        if (Array.isArray(openOrders) && openOrders.length > 0) {
-            for (const order of openOrders) {
-                // Zkontrolujeme, zda objednávka nemá klientské ID
-                // Štosuj.cz ID posílá (např. 4628110125). Naše botí limitky ho nemají.
-                if (!order.clientOrderId) {
-                    await coinmateApiCall('cancelOrder', { orderId: order.id });
-                    logMessage(`❌ Ruším starou bot limitku ID ${order.id} (${strat.pair}).`, "SYSTEM");
-                    deletedBotOrders++;
+        const openOrders = await helpers.coinmateApiCall('openOrders', { currencyPair: strat.pair });
+        if (!Array.isArray(openOrders)) {
+            logMessage(`❌ [${strat.pair}] Nepodařilo se načíst otevřené objednávky, kontrolu přeskakuji.`, "ERROR");
+            return;
+        }
+        const openIds = new Set(openOrders.map(o => String(o.id)));
+
+        const history = helpers.getHistory();
+        const ours = history.filter(t => isOwnedPendingOrder(t, strat, openIds));
+        const ourIds = new Set(history.filter(t => t.orderId != null).map(t => String(t.orderId)));
+
+        for (const order of openOrders) {
+            if (!ourIds.has(String(order.id))) {
+                logMessage(`⏭️ Ignoruji cizí objednávku ID ${order.id} (${strat.pair})`, "SYSTEM");
+            }
+        }
+
+        for (const entry of ours) {
+            const wasOpen = openIds.has(String(entry.orderId));
+
+            if (isDryRun()) {
+                logMessage(`🧪 [DRY RUN] ${wasOpen ? 'Zrušil bych' : 'Ověřil bych'} objednávku ID ${entry.orderId} (${strat.pair}).`, "SYSTEM");
+                continue;
+            }
+
+            const result = await settleOrder(entry, { cancelIfOpen: wasOpen });
+
+            if (result.stillOpen) {
+                logMessage(`❌ [${strat.pair}] Limitku ID ${entry.orderId} se nepodařilo zrušit. Nic nedokupuji, aby nevznikl dvojí nákup.`, "ERROR");
+                continue;
+            }
+            if (result.unknown) {
+                logMessage(`⚠️ [${strat.pair}] Stav objednávky ID ${entry.orderId} nelze zjistit, zkusím to příště.`, "WARN");
+                continue;
+            }
+
+            if (!wasOpen) {
+                if (result.status === 'cancelled') {
+                    logMessage(`ℹ️ [${strat.pair}] Limitka ID ${entry.orderId} byla zrušena mimo bota, nedokupuji.`, "SYSTEM");
                 } else {
-                    logMessage(`⏭️ Ignoruji cizí limitku ID ${order.id} (Client ID: ${order.clientOrderId})`, "SYSTEM");
+                    logMessage(`✅ [${strat.pair}] Limitka ID ${entry.orderId} se vyplnila.`, "TRADE");
                 }
+                continue;
             }
-            
-            if (deletedBotOrders > 0) {
-                await placeOrder(strat, 0, "market_autofallout");
+
+            if (result.status === 'filled') {
+                logMessage(`✅ [${strat.pair}] Limitka ID ${entry.orderId} se vyplnila těsně před zrušením.`, "TRADE");
+                continue;
             }
-        } 
+            const what = result.status === 'partial' ? 'částečně vyplněnou' : 'nevyplněnou';
+            logMessage(`❌ Ruším ${what} bot limitku ID ${entry.orderId} (${strat.pair}).`, "SYSTEM");
+
+            if (result.remainingFiat >= 1) {
+                await placeMarketBuy(strat, round2(result.remainingFiat), entry.orderId);
+            }
+        }
     } catch (e) {
         logMessage(`Chyba při kontrole (runCheck - ${strat.pair}): ${e.message}`, "ERROR");
     }
 }
 
-// --- POMOCNÉ FUNKCE ---
+// Je záznam v historii otevřená objednávka, o kterou se má tato strategie postarat?
+function isOwnedPendingOrder(t, strat, openIds) {
+    if (t.pair !== strat.pair || t.orderId == null) return false;
+    if (t.type === 'market_autofallout') return false;
+    if (t.status === 'open') return t.strategyId === strat.id || !t.strategyId; // bez strategyId = z doby před v2.1
+    if (!t.status) return openIds.has(String(t.orderId)); // starý, ještě neověřený záznam
+    return false;
+}
 
-async function getMarketAverage(pair, settings) {
+// =========================================================
+// 🔄 VYPOŘÁDÁNÍ OBJEDNÁVKY
+// =========================================================
+// Volitelně zruší objednávku a podle skutečného stavu na burze aktualizuje záznam v historii.
+// Vrací { status, remainingFiat } | { stillOpen: true } | { unknown: true }
+
+async function settleOrder(entry, { cancelIfOpen = false, quiet = false } = {}) {
+    const orderId = entry.orderId;
+    let cancelRes = null;
+    if (cancelIfOpen) {
+        cancelRes = await helpers.coinmateApiCall('cancelOrderWithInfo', { orderId }, { quiet });
+    }
+
+    const info = await helpers.coinmateApiCall('orderById', { orderId }, { quiet });
+    const plannedFiat = Number(entry.plannedFiat ?? entry.amountFiat);
+    const plannedSavings = Number(entry.plannedSavings ?? entry.savings ?? 0);
+    const avgPrice = Number(info?.avgPrice) || 0;
+
+    // Market nákup: jen potvrdíme stav a doplníme skutečnou cenu.
+    if (entry.type === 'market_autofallout') {
+        if (!info || info.status === 'NOT_FOUND') return { unknown: true };
+        const patch = { status: info.status === 'CANCELLED' ? 'cancelled' : 'filled' };
+        if (avgPrice > 0) {
+            patch.price = avgPrice;
+            patch.amountCrypto = plannedFiat / avgPrice;
+        }
+        helpers.updateHistoryEntry(orderId, patch);
+        return { status: patch.status, remainingFiat: 0 };
+    }
+
+    let original = Number(info?.originalAmount ?? entry.plannedCrypto ?? entry.amountCrypto);
+    let remaining;
+
+    if (info?.status === 'NOT_FOUND') {
+        // Objednávku bot prokazatelně zadal a burza ji nezná → zrušená bez vyplnění.
+        // Pokud jsme ji právě rušili, má přednost zbytek hlášený burzou při zrušení.
+        remaining = cancelRes?.success === true ? Number(cancelRes.remainingAmount) : original;
+    } else if (info) {
+        if (info.status === 'FILLED') remaining = 0;
+        else if (info.status === 'CANCELLED') remaining = Number(info.remainingAmount);
+        else return { stillOpen: true }; // OPEN / PARTIALLY_FILLED
+    } else if (cancelRes && cancelRes.success === true) {
+        remaining = Number(cancelRes.remainingAmount);
+    } else {
+        return { unknown: true };
+    }
+
+    if (!(original > 0) || !Number.isFinite(remaining)) return { unknown: true };
+    remaining = Math.min(Math.max(remaining, 0), original);
+
+    const filled = original - remaining;
+    const ratio = filled / original;
+    const status = filled <= EPSILON * original ? 'cancelled'
+                 : remaining <= EPSILON * original ? 'filled'
+                 : 'partial';
+
+    const fillPrice = avgPrice > 0 ? avgPrice : Number(entry.price);
+    helpers.updateHistoryEntry(orderId, {
+        status,
+        plannedFiat,
+        plannedSavings,
+        plannedCrypto: original,
+        amountCrypto: filled,
+        amountFiat: status === 'cancelled' ? 0 : round2(filled * fillPrice),
+        savings: round2(plannedSavings * ratio),
+        price: fillPrice,
+        settledAt: new Date().toISOString()
+    });
+
+    return { status, remainingFiat: plannedFiat * (1 - ratio) };
+}
+
+// Průběžně ověří otevřené objednávky v historii (pro statistiky): vyplněné označí, nic neruší.
+async function syncOpenOrders() {
+    if (isDryRun()) return;
+    let history;
+    try { history = helpers.getHistory(); } catch (e) { logMessage(e.message, 'ERROR'); return; }
+
+    const pending = history.filter(t => t.status === 'open' && t.orderId != null);
+    const pairs = [...new Set(pending.map(t => t.pair))];
+
+    for (const pair of pairs) {
+        const openOrders = await helpers.coinmateApiCall('openOrders', { currencyPair: pair }, { quiet: true });
+        if (!Array.isArray(openOrders)) continue;
+        const openIds = new Set(openOrders.map(o => String(o.id)));
+        for (const entry of pending.filter(t => t.pair === pair && !openIds.has(String(t.orderId)))) {
+            const r = await settleOrder(entry, { quiet: true });
+            if (r.status) logMessage(`🔄 [${pair}] Objednávka ID ${entry.orderId}: ${r.status}`, "SYSTEM");
+        }
+    }
+}
+
+// Jednorázové dohledání stavu starých záznamů (před v2.1 neměly status).
+// Běží na pozadí po startu, pomalu kvůli limitům API. Po 3 neúspěšných pokusech záznam nechá být.
+async function reconcileHistory({ delayMs = 1200 } = {}) {
+    if (isDryRun()) return;
+    let history;
+    try { history = helpers.getHistory(); } catch (e) { logMessage(e.message, 'ERROR'); return; }
+
+    const todo = history.filter(t => !t.status && t.orderId != null && (t.reconcileAttempts || 0) < 3);
+    if (todo.length === 0) return;
+    logMessage(`🔎 Ověřuji stav ${todo.length} starých záznamů v historii (cca ${Math.ceil(todo.length * delayMs / 60000)} min)...`, "SYSTEM");
+
+    const counts = {};
+    for (const entry of todo) {
+        await sleep(delayMs);
+        const r = await settleOrder(entry, { quiet: true });
+        let outcome = r.status;
+        if (r.stillOpen) { helpers.updateHistoryEntry(entry.orderId, { status: 'open' }); outcome = 'open'; }
+        if (r.unknown) {
+            helpers.updateHistoryEntry(entry.orderId, { reconcileAttempts: (entry.reconcileAttempts || 0) + 1 });
+            outcome = 'unknown';
+        }
+        counts[outcome] = (counts[outcome] || 0) + 1;
+    }
+    logMessage(`🔎 Ověření historie hotovo: ${JSON.stringify(counts)}`, "SYSTEM");
+}
+
+// =========================================================
+// 🧮 POMOCNÉ FUNKCE
+// =========================================================
+
+async function getMarketAverage(strat) {
+    const pair = strat.pair;
+    const settings = strat.settings;
     let minutesHistory = 1440 * 3;
 
     if (settings && settings.averageCalculation === 'current_price') {
-        const ticker = await coinmateApiCall('ticker', { currencyPair: pair });
+        const ticker = await helpers.coinmateApiCall('ticker', { currencyPair: pair });
         if (ticker && ticker.last) return Number(ticker.last);
         return null;
     }
@@ -105,7 +290,7 @@ async function getMarketAverage(pair, settings) {
             logMessage(`ℹ️ [${pair}] První nákup (žádná historie). Beru průměr za 24h.`, "SYSTEM");
             minutesHistory = 1440;
         }
-    } 
+    }
     else if (settings && settings.averageCalculation === 'fixed') {
         const val = settings.fixedValue || 3;
         const unit = settings.fixedUnit || 'days';
@@ -115,117 +300,140 @@ async function getMarketAverage(pair, settings) {
         if (unit === 'months') minutesHistory = val * 43200;
     }
 
-    const data = await coinmateApiCall('transactions', { currencyPair: pair, minutesIntoHistory: minutesHistory });
-    
-    if (Array.isArray(data) && data.length > 0) {
-        let sum = 0;
-        data.forEach(t => sum += Number(t.price));
-        return sum / data.length;
-    } 
-    
-    logMessage(`⚠️ [${pair}] Historie trhu je prázdná, zkouším náhradní řešení (Ticker)...`, "warn");
-    const ticker = await coinmateApiCall('ticker', { currencyPair: pair });
-    if (ticker && ticker.last) {
-        return Number(ticker.last);
-    }
+    const ref = await pricing.getReferencePrice(pair, minutesHistory, strat);
+    if (ref) return ref.price;
 
+    logMessage(`⚠️ [${pair}] Historie trhu je prázdná, zkouším náhradní řešení (Ticker)...`, "WARN");
+    const ticker = await helpers.coinmateApiCall('ticker', { currencyPair: pair });
+    if (ticker && ticker.last) return Number(ticker.last);
     return null;
 }
 
 function getLastTradeDate(pair) {
-    const history = getHistory(); 
-    const trades = history.filter(t => t.pair === pair).sort((a, b) => new Date(b.date) - new Date(a.date));
+    const trades = helpers.getHistorySafe()
+        .filter(t => t.pair === pair && helpers.isFilledTrade(t))
+        .sort((a, b) => new Date(b.date) - new Date(a.date));
     return trades.length > 0 ? trades[0].date : null;
 }
 
-async function placeOrder(strat, price, type, referenceMarketPrice) {
-    const amountFiat = strat.amount;
-    
-    if (type === "market_autofallout") {
-        const res = await coinmateApiCall('buyInstant', { 
-            total: amountFiat, 
-            currencyPair: strat.pair
-        });
-        
-        const isSuccess = (res && res.success) || (res && !isNaN(res));
+// Coinmate vrací v `data` přímo ID objednávky (číslo).
+function parseOrderId(res) {
+    if (res == null || res === false) return null;
+    if (typeof res === 'object') return res.data ?? res.orderId ?? null;
+    return isNaN(res) ? null : res;
+}
 
-        if (isSuccess) {
-            const orderId = res.success ? res.data : res;
-            logMessage(`✅ [${strat.pair}] Market nákup (Autofallout) dokončen (ID ${orderId}).`, "TRADE");
-
-            let executionPrice = 0;
-            let estimatedCrypto = 0;
-
-            try {
-                const prices = await getCurrentPrices([strat.coinGeckoId], strat.fiat);
-                if (prices && prices[strat.coinGeckoId]) {
-                    executionPrice = prices[strat.coinGeckoId][strat.fiat.toLowerCase()];
-                    if (executionPrice > 0) {
-                        estimatedCrypto = amountFiat / executionPrice;
-                    }
-                }
-            } catch (e) {
-                logMessage(`Chyba při stahování ceny z CoinGecko: ${e.message}`, "WARN");
-            }
-
-            addToHistory({
-                date: new Date().toISOString(),
-                pair: strat.pair,
-                amountFiat: Number(amountFiat),
-                amountCrypto: Number(estimatedCrypto),
-                savings: 0,
-                type: 'market_autofallout',
-                orderId: orderId,
-                price: Number(executionPrice)
-            });
-        } else {
-             logMessage(`❌ [${strat.pair}] Chyba Market nákupu: ${JSON.stringify(res)}`, "ERROR");
-        }
-        return;
-    }
-
+async function placeLimitOrder(strat, price, type, referenceMarketPrice) {
+    const amountFiat = Number(strat.amount);
     const rounding = PAIR_SETTINGS[strat.pair] || { price: 2, amount: 4 };
     const amountCrypto = (amountFiat / price).toFixed(rounding.amount);
     const cleanPrice = Number(price).toFixed(rounding.price);
-    
-    // Návrat k původní funkčnosti: Nezadáme žádné clientOrderId
-    const res = await coinmateApiCall('buyLimit', { 
-        amount: amountCrypto, 
-        price: cleanPrice, 
+
+    let savings = 0;
+    if (referenceMarketPrice && price < referenceMarketPrice) {
+        savings = amountFiat * ((referenceMarketPrice / price) - 1);
+    }
+
+    if (isDryRun()) {
+        logMessage(`🧪 [DRY RUN] [${strat.pair}] Zadal bych limitku: ${amountCrypto} za ${cleanPrice} (${amountFiat} ${strat.fiat || ''}).`, "TRADE");
+        return;
+    }
+
+    const res = await helpers.coinmateApiCall('buyLimit', {
+        amount: amountCrypto,
+        price: cleanPrice,
         currencyPair: strat.pair
     });
-    
-    const isSuccess = (res && res.success) || (res && !isNaN(res)); 
+    const orderId = parseOrderId(res);
 
-    if (isSuccess) {
-        let savings = 0;
-        if (referenceMarketPrice && price < referenceMarketPrice) {
-            savings = amountFiat * ((referenceMarketPrice / price) - 1);
-        }
-
-        const orderId = res.success ? res.data : res;
-
-        const tradeData = {
-            date: new Date().toISOString(),
-            pair: strat.pair,
-            amountFiat: Number(amountFiat),
-            amountCrypto: Number(amountCrypto),
-            savings: Number(savings.toFixed(2)),
-            type: type,
-            price: Number(cleanPrice),
-            orderId: orderId
-        };
-
-        if (type === "market") {
-             logMessage(`✅ [${strat.pair}] Okamžitý nákup (Limitka za market cenu) ID ${orderId}.`, "TRADE");
-             addToHistory(tradeData);
-        } else {
-            logMessage(`✅ [${strat.pair}] Limitka za ${cleanPrice} zadána (ID ${orderId}). Teoretická úspora: ${Math.round(savings)} CZK`, "TRADE");
-            addToHistory(tradeData);
-        }
-    } else {
+    if (orderId == null) {
         logMessage(`❌ [${strat.pair}] Chyba při zadávání Limitky: ${JSON.stringify(res)}`, "ERROR");
+        return;
+    }
+
+    // Do historie jako 'open'. Do statistik se počítá až po vyplnění (syncOpenOrders / runCheck).
+    helpers.addToHistory({
+        date: new Date().toISOString(),
+        pair: strat.pair,
+        strategyId: strat.id,
+        type,
+        orderId,
+        price: Number(cleanPrice),
+        amountFiat,
+        amountCrypto: Number(amountCrypto),
+        savings: Number(savings.toFixed(2)),
+        status: 'open'
+    });
+
+    if (type === "market") {
+        logMessage(`✅ [${strat.pair}] Okamžitý nákup (Limitka za market cenu) ID ${orderId}.`, "TRADE");
+    } else {
+        logMessage(`✅ [${strat.pair}] Limitka za ${cleanPrice} zadána (ID ${orderId}). Teoretická úspora: ${Math.round(savings)} ${strat.fiat || 'CZK'}`, "TRADE");
     }
 }
 
-module.exports = { runBuy, runCheck };
+async function placeMarketBuy(strat, amountFiat, replacesOrderId) {
+    const res = await helpers.coinmateApiCall('buyInstant', { total: amountFiat, currencyPair: strat.pair });
+    const orderId = parseOrderId(res);
+
+    if (orderId == null) {
+        logMessage(`❌ [${strat.pair}] Chyba Market nákupu: ${JSON.stringify(res)}`, "ERROR");
+        return;
+    }
+    logMessage(`✅ [${strat.pair}] Market nákup (Autofallout) za ${amountFiat} dokončen (ID ${orderId}).`, "TRADE");
+
+    const fill = await getMarketFill(strat, orderId, amountFiat);
+
+    helpers.addToHistory({
+        date: new Date().toISOString(),
+        pair: strat.pair,
+        strategyId: strat.id,
+        type: 'market_autofallout',
+        orderId,
+        replacesOrderId,
+        price: fill.price,
+        amountFiat,
+        amountCrypto: fill.amountCrypto,
+        fee: fill.fee,
+        priceSource: fill.source,
+        savings: 0,
+        status: 'filled'
+    });
+}
+
+// Skutečná cena market nákupu: 1) obchody z tradeHistory, 2) avgPrice z orderById, 3) odhad z CoinGecka.
+async function getMarketFill(strat, orderId, amountFiat) {
+    await sleep(1500); // obchod se v historii burzy objeví s malým zpožděním
+
+    const trades = await helpers.coinmateApiCall('tradeHistory', { currencyPair: strat.pair, limit: 50 }, { quiet: true });
+    if (Array.isArray(trades)) {
+        const own = trades.filter(t => String(t.orderId) === String(orderId));
+        const amount = own.reduce((s, t) => s + Number(t.amount), 0);
+        if (amount > 0) {
+            const cost = own.reduce((s, t) => s + Number(t.amount) * Number(t.price), 0);
+            const fee = own.reduce((s, t) => s + (Number(t.fee) || 0), 0);
+            return { price: cost / amount, amountCrypto: amount, fee, source: 'coinmate_trades' };
+        }
+    }
+
+    const info = await helpers.coinmateApiCall('orderById', { orderId }, { quiet: true });
+    const avgPrice = Number(info?.avgPrice);
+    if (avgPrice > 0) {
+        return { price: avgPrice, amountCrypto: amountFiat / avgPrice, fee: null, source: 'coinmate_avg_price' };
+    }
+
+    try {
+        const prices = await helpers.getCurrentPrices([strat.coinGeckoId], strat.fiat);
+        const p = Number(prices?.[strat.coinGeckoId]?.[String(strat.fiat).toLowerCase()]);
+        if (p > 0) return { price: p, amountCrypto: amountFiat / p, fee: null, source: 'coingecko_estimate' };
+    } catch (e) {
+        logMessage(`Chyba při stahování ceny z CoinGecko: ${e.message}`, "WARN");
+    }
+    return { price: 0, amountCrypto: 0, fee: null, source: 'unknown' };
+}
+
+module.exports = {
+    runBuy, runCheck, syncOpenOrders, reconcileHistory,
+    // pro testy
+    settleOrder, isOwnedPendingOrder, parseOrderId
+};

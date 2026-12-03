@@ -1,158 +1,206 @@
 const fs = require('fs');
 const path = require('path');
-let fetch;
-try { fetch = require('node-fetch'); } catch (e) { fetch = global.fetch; }
-const crypto = require('crypto'); 
+const crypto = require('crypto');
 
-const DATA_DIR = path.resolve(__dirname, 'data');
+const DATA_DIR = process.env.DATA_DIR || path.resolve(__dirname, 'data');
+const LOG_DIR = process.env.LOG_DIR || path.resolve(__dirname, 'logs');
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
-const LOG_FILE = path.resolve(__dirname, 'bot.log');
-const STATE_FILE = path.resolve(__dirname, 'bot_state.json');
+const LOG_FILE = path.join(LOG_DIR, 'bot.log');
 const HISTORY_FILE = path.join(DATA_DIR, 'history.json');
 
-if (!fs.existsSync(DATA_DIR)) { try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch(e) {} }
+const LOG_MAX_BYTES = 5 * 1024 * 1024; // při 5 MB se log přesune do bot.log.1
+const USER_AGENT = 'bot/coinmate-dca-bot (v2.1.0)';
+
+for (const dir of [DATA_DIR, LOG_DIR]) {
+  if (!fs.existsSync(dir)) { try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {} }
+}
+
+// =========================================================
+// 💾 BEZPEČNÉ ČTENÍ / ZÁPIS JSON
+// =========================================================
+
+// Zápis přes dočasný soubor + rename: při pádu uprostřed zápisu zůstane starý soubor celý.
+function writeJsonAtomic(file, data, mode) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), mode ? { mode } : undefined);
+  if (mode) fs.chmodSync(tmp, mode);
+  fs.renameSync(tmp, file);
+}
 
 function getConfig() {
   if (fs.existsSync(CONFIG_PATH)) return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   return null;
 }
 
+// Config obsahuje API klíče → čitelný jen pro vlastníka (0600).
+function saveConfig(config) {
+  writeJsonAtomic(CONFIG_PATH, config, 0o600);
+}
+
+// =========================================================
+// 📜 LOGOVÁNÍ (s rotací)
+// =========================================================
+
+function rotateLogIfNeeded() {
+  try {
+    if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > LOG_MAX_BYTES) {
+      fs.renameSync(LOG_FILE, `${LOG_FILE}.1`);
+    }
+  } catch (e) {}
+}
+
 function logMessage(message, label = 'SYSTEM') {
-  const timestamp = new Date().toISOString();
-  console.log(`[${timestamp}] [${label}] ${message}`);
-  try { fs.appendFileSync(LOG_FILE, `[${timestamp}] [${label}] ${message}\n`, 'utf8'); } catch (e) {}
+  const line = `[${new Date().toISOString()}] [${label}] ${message}`;
+  console.log(line);
+  try {
+    rotateLogIfNeeded();
+    fs.appendFileSync(LOG_FILE, line + '\n', 'utf8');
+  } catch (e) {}
+}
+
+// Vrátí posledních `lines` řádků logu, čte jen konec souboru.
+function tailLog(lines = 100, maxBytes = 64 * 1024) {
+  if (!fs.existsSync(LOG_FILE)) return null;
+  const size = fs.statSync(LOG_FILE).size;
+  const start = Math.max(0, size - maxBytes);
+  const fd = fs.openSync(LOG_FILE, 'r');
+  try {
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    let text = buf.toString('utf8');
+    if (start > 0) text = text.slice(text.indexOf('\n') + 1); // první řádek může být useknutý
+    return text.trim().split('\n').slice(-lines).join('\n');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// =========================================================
+// 📒 HISTORIE OBCHODŮ
+// =========================================================
+// Záznam: { date, pair, strategyId, type, orderId, price, amountFiat, amountCrypto,
+//           savings, status: 'open' | 'filled' | 'partial' | 'cancelled' }
+// Staré záznamy (před v2.1) nemají status, dokud je neověří reconcileHistory().
+
+function getHistory() {
+  if (!fs.existsSync(HISTORY_FILE)) return [];
+  const raw = fs.readFileSync(HISTORY_FILE, 'utf8');
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    // Poškozený soubor NIKDY nepřepisujeme. Zálohujeme ho a zápis odmítneme.
+    // Název podle mtime → jedna záloha na jednu verzi poškozeného souboru, ne při každém čtení.
+    const backup = `${HISTORY_FILE}.corrupt-${Math.round(fs.statSync(HISTORY_FILE).mtimeMs)}`;
+    try { if (!fs.existsSync(backup)) fs.copyFileSync(HISTORY_FILE, backup); } catch (_) {}
+    throw new Error(`history.json je poškozený (záloha: ${path.basename(backup)}): ${e.message}`);
+  }
+}
+
+// Bezpečná varianta pro čtení (statistiky, UI): při chybě vrátí [] a zaloguje.
+function getHistorySafe() {
+  try { return getHistory(); } catch (e) { logMessage(e.message, 'ERROR'); return []; }
 }
 
 function addToHistory(trade) {
-  let history = [];
-  if (fs.existsSync(HISTORY_FILE)) { try { history = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8')); } catch(e) {} }
+  const history = getHistory(); // při poškozeném souboru vyhodí chybu → nic nepřepíšeme
   if (!trade.date) trade.date = new Date().toISOString();
   history.push(trade);
-  fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
+  writeJsonAtomic(HISTORY_FILE, history);
 }
 
-function getHistory() {
-  if (fs.existsSync(HISTORY_FILE)) { try { return JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8')); } catch(e) { return []; } }
-  return [];
+// Upraví záznam podle orderId. Synchronní read-modify-write → v rámci jednoho procesu bez kolizí.
+function updateHistoryEntry(orderId, patch) {
+  const history = getHistory();
+  const entry = history.find(t => String(t.orderId) === String(orderId));
+  if (!entry) return null;
+  Object.assign(entry, patch);
+  writeJsonAtomic(HISTORY_FILE, history);
+  return entry;
 }
 
-async function getCoinGeckoHistory(assetId, days, vsCurrency) {
-  const url = `https://api.coingecko.com/api/v3/coins/${assetId}/market_chart?vs_currency=${vsCurrency.toLowerCase()}&days=${days}&interval=daily`;
-  try {
-    const response = await fetch(url);
-    const data = await response.json();
-    return data.prices ? data.prices.map(p => p[1]) : null;
-  } catch (error) {
-    logMessage(`CoinGecko Error: ${error.message}`, 'ERROR');
-    return null;
-  }
+// Obchody, které se opravdu vyplnily (pro statistiky).
+// Staré záznamy bez statusu se počítají jako dřív, dokud je reconcile neověří.
+function isFilledTrade(t) {
+  return !t.status || t.status === 'filled' || t.status === 'partial';
 }
+
+// =========================================================
+// 🌐 COINGECKO (jen odhad ceny jako poslední záloha + hodnota portfolia)
+// =========================================================
 
 async function getCurrentPrices(coinIds, vsCurrency = 'czk') {
-    if (!coinIds || coinIds.length === 0) return {};
-    const url = `https://api.coingecko.com/api/v3/simple/price?ids=${coinIds.join(',')}&vs_currencies=${vsCurrency.toLowerCase()}`;
-    try { const r = await fetch(url); return await r.json(); } catch (e) { return {}; }
+  if (!coinIds || coinIds.length === 0) return {};
+  const url = `https://api.coingecko.com/api/v3/simple/price?ids=${coinIds.join(',')}&vs_currencies=${vsCurrency.toLowerCase()}`;
+  try { const r = await fetch(url); return await r.json(); } catch (e) { return {}; }
 }
 
 // =========================================================
-// 🚀 FINÁLNÍ HYBRIDNÍ FUNKCE (Production Ready)
+// 🚀 COINMATE API
 // =========================================================
-async function coinmateApiCall(endpoint, params = {}) {
-  // Seznam veřejných metod (tradingHistory zde NENÍ, protože je private)
-  const publicMethods = ['orderBook', 'ticker', 'transactions']; 
-  const isPublic = publicMethods.includes(endpoint);
-  
-  // 1. Očista parametrů (Limit vadí veřejnému orderBooku)
-  if (endpoint === 'orderBook' && params.limit) {
-      delete params.limit;
+
+const PUBLIC_METHODS = ['orderBook', 'ticker', 'transactions'];
+
+// Coinmate vyžaduje, aby každý nonce byl větší než předchozí → monotónní čítač.
+let lastNonce = 0;
+function nextNonce() {
+  lastNonce = Math.max(Date.now(), lastNonce + 1);
+  return lastNonce;
+}
+
+async function coinmateApiCall(endpoint, params = {}, { quiet = false } = {}) {
+  const logError = (msg) => { if (!quiet) logMessage(msg, 'ERROR'); };
+
+  if (PUBLIC_METHODS.includes(endpoint)) {
+    const query = { ...params };
+    if (endpoint === 'orderBook') delete query.limit; // limit vadí veřejnému orderBooku
+    const url = `https://coinmate.io/api/${endpoint}?${new URLSearchParams(query)}`;
+    try {
+      const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT } });
+      const json = JSON.parse(await res.text());
+      if (json.error) { logError(`API Error (${endpoint}): ${json.errorMessage}`); return null; }
+      return json.data;
+    } catch (error) {
+      logError(`Network Error (${endpoint}): ${error.message}`);
+      return null;
+    }
   }
 
-  // A) VEŘEJNÉ METODY -> GET
-  if (isPublic) {
-      const queryParams = new URLSearchParams(params).toString();
-      const url = `https://coinmate.io/api/${endpoint}?${queryParams}`;
-      
-      try {
-          const res = await fetch(url, {
-              headers: { 'User-Agent': 'bot/coinmate-dca-bot (v1.2.3)' }
-          });
-          const textRes = await res.text();
-          let json;
-          try { json = JSON.parse(textRes); } catch(e) { return null; }
-
-          if (json.error) {
-              logMessage(`API Error (${endpoint}): ${json.errorMessage}`, 'ERROR');
-              return null;
-          }
-          return json.data;
-      } catch (error) {
-          logMessage(`Network Error (${endpoint}): ${error.message}`, 'ERROR');
-          return null;
-      }
-  }
-
-  // B) SOUKROMÉ METODY -> POST
   const config = getConfig();
-  if (!config?.api?.clientId) { 
-      logMessage('Missing API Config', 'ERROR'); 
-      return null; 
-  }
+  if (!config?.api?.clientId) { logError('Missing API Config'); return null; }
 
   const { clientId, publicKey, privateKey } = config.api;
-  const nonce = Date.now();
-  const message = "" + nonce + clientId + publicKey;
-  const signature = crypto.createHmac('sha256', privateKey).update(message).digest('hex').toUpperCase();
+  const nonce = nextNonce();
+  const signature = crypto.createHmac('sha256', privateKey)
+    .update(`${nonce}${clientId}${publicKey}`).digest('hex').toUpperCase();
 
-  const bodyParams = new URLSearchParams();
-  bodyParams.append('clientId', clientId);
-  bodyParams.append('publicKey', publicKey);
-  bodyParams.append('nonce', nonce);
-  bodyParams.append('signature', signature);
-  
-  for (const key in params) {
-      bodyParams.append(key, params[key]);
-  }
+  const body = new URLSearchParams({ clientId, publicKey, nonce: String(nonce), signature });
+  for (const key in params) body.append(key, params[key]);
 
   try {
     const res = await fetch(`https://coinmate.io/api/${endpoint}`, {
       method: 'POST',
-      headers: { 
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': 'bot/coinmate-dca-bot (v1.2.3)'
-      },
-      body: bodyParams.toString()
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': USER_AGENT },
+      body: body.toString()
     });
-
-    const textRes = await res.text();
-    let json;
-    try { json = JSON.parse(textRes); } catch(e) { return null; }
-
+    const json = JSON.parse(await res.text());
     if (json.error) {
-       if (endpoint === 'tradingHistory' && json.errorMessage === 'No result') return [];
-       logMessage(`API Error (${endpoint}): ${json.errorMessage}`, 'ERROR');
-       return null;
+      if (endpoint === 'tradeHistory' && json.errorMessage === 'No result') return [];
+      // Coinmate neuchovává zrušené objednávky, ze kterých se nic nevyplnilo → vrací tuto chybu.
+      if (endpoint === 'orderById' && json.errorMessage === 'No order with given ID') return { status: 'NOT_FOUND' };
+      logError(`API Error (${endpoint}): ${json.errorMessage}`);
+      return null;
     }
     return json.data;
-
   } catch (error) {
-    logMessage(`Network Error (${endpoint}): ${error.message}`, 'ERROR');
+    logError(`Network Error (${endpoint}): ${error.message}`);
     return null;
   }
 }
 
-function readState(pair) {
-  if (fs.existsSync(STATE_FILE)) { try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))[pair]; } catch (e) {} }
-  return null;
-}
-function writeState(pair, data) {
-  let s = {}; if (fs.existsSync(STATE_FILE)) { try { s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch(e) {} }
-  s[pair] = data; fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
-}
-function deleteState(pair) {
-  if (fs.existsSync(STATE_FILE)) { try { let s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); if(s[pair]) { delete s[pair]; fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2)); } } catch(e) {} }
-}
-
-module.exports = { 
-    logMessage, getCoinGeckoHistory, getCurrentPrices, coinmateApiCall, 
-    readState, writeState, deleteState, getConfig, addToHistory, getHistory 
+module.exports = {
+  DATA_DIR, LOG_FILE, HISTORY_FILE,
+  logMessage, tailLog, getCurrentPrices, coinmateApiCall,
+  getConfig, saveConfig, writeJsonAtomic,
+  getHistory, getHistorySafe, addToHistory, updateHistoryEntry, isFilledTrade
 };

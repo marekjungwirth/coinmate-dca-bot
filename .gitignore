@@ -11,6 +11,8 @@ bot_state.json
 bot_logs/
 logs/
 *.log
+*.log.1
+*.tmp
 
 # Diagnostické skripty / Local debug scripts
 debug_keys.js

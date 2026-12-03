@@ -1,15 +1,15 @@
 {
   "name": "coinmate-dca-bot",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Smart DCA Bot pro Coinmate (Open Source)",
-  "main": "app.js",
+  "main": "server.js",
   "scripts": {
-    "start": "node app.js",
-    "background": "pm2 start app.js --name coinmate-bot",
-    "stop": "pm2 stop coinmate-bot",
-    "restart": "pm2 restart coinmate-bot",
-    "logs": "pm2 logs coinmate-bot",
-    "monitor": "pm2 monit"
+    "start": "node server.js",
+    "dry-run": "DRY_RUN=1 node scripts/dry-run.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "keywords": [
     "coinmate",
@@ -21,12 +21,7 @@
   "author": "Marek Jungwirth",
   "license": "ISC",
   "dependencies": {
-    "body-parser": "^2.2.1",
-    "cors": "^2.8.5",
-    "crypto-js": "^4.2.0",
     "express": "^5.2.1",
-    "node-fetch": "^2.7.0",
-    "node-schedule": "^2.1.1",
-    "pm2": "latest"
+    "node-schedule": "^2.1.1"
   }
 }

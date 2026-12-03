@@ -14,7 +14,8 @@ Bot má vlastní **webový dashboard**, kde si vše jednoduše naklikáte. Žád
 * **📈 Portfolio tracker:** Dashboard s grafy růstu množství vašich assetů v čase.
 * **🧠 Smart DCA s individuálním dipem:** Každá mince má vlastní nastavení slevy (Dip %). Bot vypočítá průměr a nastaví limitku na míru každé kryptoměně.
 * **⏱️ 3 režimy strategie:** Referenční cenu lze počítat dynamicky (od posledního nákupu), fixně (průměr za X dní) nebo od aktuální ceny.
-* **🛡️ Auto-fallout:** Pokud se cena nepropadne pod vaši slevu, bot před koncem cyklu koupí za market, abyste o nákup nepřišli.
+* **🛡️ Auto-fallout:** Pokud se cena nepropadne pod vaši slevu, bot 5 minut před dalším nákupem svou limitku zruší a koupí za market, abyste o nákup nepřišli. Když se limitka vyplnila jen částečně, dokoupí jen zbytek.
+* **🤝 Nesahá na cizí objednávky:** Bot si pamatuje ID svých limitek a ruší jen ty. Ruční objednávky ani jiné služby (např. Štosuj.cz) neovlivní.
 * **🖥️ Portfolio v kapse:** Automatické stahování zůstatků z burzy a výpočet celkové hodnoty v CZK/EUR.
 
 ## 🚀 Instalace (Docker, doporučeno pro NAS)
@@ -46,6 +47,12 @@ Otevřete dashboard v prohlížeči: **`http://IP-VAŠEHO-ZAŘÍZENÍ:8085`** a 
 
 Bot nabízí tři režimy výpočtu „férové ceny“, od které se odečítá nastavená sleva (dip):
 
+> **Odkud se bere průměr:** Coinmate vrací jen posledních 1000 obchodů (u BTC to jsou zhruba 3 hodiny).
+> Když to na zvolené období stačí, bot počítá průměr vážený objemem přímo z obchodů na Coinmate.
+> Pro delší období bere průměr z CoinGecka a přepočte ho na cenovou hladinu Coinmate
+> (porovná obě burzy za společné poslední hodiny). Když CoinGecko nefunguje, použije data z Coinmate a zapíše varování do logu.
+> Volitelně lze nastavit vlastní CoinGecko Demo API klíč v proměnné `COINGECKO_API_KEY`.
+
 ### 1. Od posledního nákupu (`last_buy`)
 - **Jak to funguje:** Bot zjistí datum vaší poslední transakce pro daný pár a vypočítá průměrnou cenu trhu od tohoto data do současnosti.
 - **Vhodné pro:** DCA akumulaci. Nakupujete pod průměrem trhu od doby, kdy jste naposledy nakoupili.
@@ -62,7 +69,7 @@ Bot nabízí tři režimy výpočtu „férové ceny“, od které se odečítá
 
 ## 🛠️ Manuální instalace bez Dockeru
 
-S nainstalovaným Node.js (v18+):
+S nainstalovaným Node.js (v20+, doporučeno v24):
 
 ```bash
 npm install
@@ -70,6 +77,25 @@ DASHBOARD_PASSWORD='vase-heslo' node server.js
 ```
 
 Dashboard poběží na **`http://localhost:3000`**.
+
+### 🧪 Zkušební běh (dry run)
+Spustí jednou nákup i kontrolu pro všechny strategie, ale **nezadá ani nezruší žádnou objednávku**, jen vypíše, co by udělal:
+```bash
+npm run dry-run                              # bez Dockeru
+docker exec coinmate-bot npm run dry-run     # v Dockeru
+```
+
+### ✅ Testy
+```bash
+npm test
+```
+
+### 📁 Kde jsou data
+* `data/config.json`: nastavení a API klíče (práva 0600)
+* `data/history.json`: historie obchodů (zapisuje se atomicky; poškozený soubor se nepřepíše, ale zazálohuje)
+* `logs/bot.log`: logy (v Dockeru složka `bot_logs/`), při 5 MB se přesunou do `bot.log.1`
+
+Každý obchod v historii má stav `open` (čeká), `filled`, `partial` nebo `cancelled`. Statistiky na dashboardu počítají jen skutečně vyplněné obchody.
 
 ## 🔒 Bezpečnost
 
@@ -95,7 +121,8 @@ The bot comes with its own **web dashboard**, so everything is configured by cli
 * **📈 Portfolio tracker:** Dashboard with charts of how your holdings grow over time.
 * **🧠 Smart DCA with per-coin dip:** Every coin has its own discount setting (Dip %). The bot computes an average price and places a limit order tailored to each coin.
 * **⏱️ 3 strategy modes:** The reference price can be dynamic (since the last buy), fixed (average over X days) or based on the current price.
-* **🛡️ Auto-fallout:** If the price never drops below your discount, the bot buys at market before the cycle ends, so you never miss a purchase.
+* **🛡️ Auto-fallout:** If the price never drops below your discount, the bot cancels its limit order 5 minutes before the next buy and buys at market, so you never miss a purchase. If the limit order was only partly filled, it buys just the rest.
+* **🤝 Leaves other orders alone:** The bot remembers the IDs of its own limit orders and cancels only those. Manual orders and other services (e.g. Štosuj.cz) are not touched.
 * **🖥️ Portfolio at a glance:** Balances are fetched from the exchange automatically and totalled in CZK/EUR.
 
 ## 🚀 Installation (Docker, recommended for a NAS)
@@ -129,6 +156,12 @@ The dashboard itself is in Czech; the labels above are translated in brackets.
 
 The bot offers three ways to compute a "fair price", from which your discount (dip) is subtracted:
 
+> **Where the average comes from:** Coinmate returns only the last 1000 trades (for BTC roughly 3 hours).
+> When that covers the chosen period, the bot uses a volume-weighted average of Coinmate trades.
+> For longer periods it takes the CoinGecko average and scales it to Coinmate's price level
+> (comparing both over the most recent shared hours). If CoinGecko is down, it falls back to Coinmate data and logs a warning.
+> Optionally set your own CoinGecko Demo API key in `COINGECKO_API_KEY`.
+
 ### 1. Since last buy (`last_buy`)
 - **How it works:** The bot finds the date of your last trade on the pair and computes the average market price from that date until now.
 - **Good for:** DCA accumulation. You buy below the market average since you last bought.
@@ -145,7 +178,7 @@ The bot offers three ways to compute a "fair price", from which your discount (d
 
 ## 🛠️ Manual installation without Docker
 
-With Node.js (v18+) installed:
+With Node.js (v20+, v24 recommended) installed:
 
 ```bash
 npm install
@@ -153,6 +186,25 @@ DASHBOARD_PASSWORD='your-password' node server.js
 ```
 
 The dashboard runs at **`http://localhost:3000`**.
+
+### 🧪 Dry run
+Runs the buy and the check once for every strategy, but **places and cancels no orders**; it only logs what it would do:
+```bash
+npm run dry-run                              # without Docker
+docker exec coinmate-bot npm run dry-run     # in Docker
+```
+
+### ✅ Tests
+```bash
+npm test
+```
+
+### 📁 Where the data lives
+* `data/config.json`: settings and API keys (mode 0600)
+* `data/history.json`: trade history (written atomically; a corrupt file is backed up, never overwritten)
+* `logs/bot.log`: logs (the `bot_logs/` folder in Docker), moved to `bot.log.1` at 5 MB
+
+Every trade in the history has a status of `open` (waiting), `filled`, `partial` or `cancelled`. Dashboard stats count only trades that actually filled.
 
 ## 🔒 Security
 

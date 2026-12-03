@@ -85,7 +85,7 @@
         <h3 style="margin-top:0">📊 Celkové Portfolio</h3>
         <div class="stats-grid">
             <div class="stat-box"><div class="stat-label">Hodnota na burze</div><div class="stat-val" style="color:var(--primary)" id="total-value">...</div></div>
-            <div class="stat-box"><div class="stat-label">Bot: Investováno</div><div class="stat-val" id="bot-invested">0</div></div>
+            <div class="stat-box"><div class="stat-label">Bot: Investováno</div><div class="stat-val" id="bot-invested">0</div><div class="stat-label" id="bot-pending" style="margin-top:6px"></div></div>
             <div class="stat-box"><div class="stat-label">Bot: Ušetřeno</div><div class="stat-val" style="color:var(--success)" id="bot-saved">0</div></div>
             <div class="stat-box"><div class="stat-label">Počet obchodů</div><div class="stat-val" id="bot-trades">0</div></div>
         </div>
@@ -234,6 +234,10 @@
             document.getElementById('bot-invested').innerText = `${Math.round(data.botStats.invested).toLocaleString()} ${selectedCurrency.toUpperCase()}`;
             document.getElementById('bot-saved').innerText = `${Math.round(data.botStats.saved).toLocaleString()} ${selectedCurrency.toUpperCase()}`;
             document.getElementById('bot-trades').innerText = data.botStats.tradeCount;
+            const pendingEl = document.getElementById('bot-pending');
+            pendingEl.innerText = data.botStats.pendingCount > 0
+                ? `+ ${Math.round(data.botStats.pending).toLocaleString()} ${selectedCurrency.toUpperCase()} čeká v ${data.botStats.pendingCount} limitkách`
+                : '';
         } catch(e) {}
     }
 

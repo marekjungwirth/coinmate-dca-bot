@@ -1,15 +1,17 @@
 const express = require('express');
-const bodyParser = require('body-parser');
-const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const schedule = require('node-schedule');
-const { runBuy, runCheck } = require('./logic');
-const { logMessage, getHistory, getCurrentPrices, coinmateApiCall } = require('./helpers');
-
-const crypto = require('crypto');
+const { runBuy, runCheck, syncOpenOrders, reconcileHistory } = require('./logic');
+const { isBuyDay, isCheckTime, checkHour } = require('./scheduling');
+const { COIN_MAPPING, buildActiveStrat } = require('./strategies');
+const {
+  logMessage, tailLog, getHistorySafe, isFilledTrade, getCurrentPrices, coinmateApiCall,
+  getConfig, saveConfig
+} = require('./helpers');
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // --- Ochrana dashboardu heslem (HTTP Basic auth) ---
 // Heslo se nastavuje proměnnou prostředí DASHBOARD_PASSWORD (v Dockeru přes soubor .env).
@@ -38,15 +40,8 @@ function basicAuth(req, res, next) {
 }
 
 app.use(basicAuth);
-app.use(bodyParser.json());
-app.use(express.static('public'));
-
-const CONFIG_PATH = path.join(__dirname, 'data', 'config.json');
-
-const COIN_MAPPING = { 
-  'BTC': 'bitcoin', 'ETH': 'ethereum', 'SOL': 'solana', 
-  'LTC': 'litecoin', 'XRP': 'ripple', 'ADA': 'cardano' 
-};
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
 
 const COIN_COLORS = { 
   'BTC': '#f7931a', 'ETH': '#627eea', 'SOL': '#9945FF', 
@@ -55,16 +50,26 @@ const COIN_COLORS = {
 
 let scheduledJobs = [];
 
+// Každá strategie má stabilní ID, aby kontrola rušila jen své vlastní limitky.
+function ensureStrategyIds(config) {
+  let changed = false;
+  for (const strat of config.strategies || []) {
+    if (!strat.id) { strat.id = crypto.randomUUID().slice(0, 8); changed = true; }
+  }
+  return changed;
+}
+
 function startBot() {
   stopBot();
 
-  if (!fs.existsSync(CONFIG_PATH)) {
+  const config = getConfig();
+  if (!config) {
     logMessage("Waiting for configuration...", "SYSTEM");
     return false;
   }
 
-  const config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-  
+  if (ensureStrategyIds(config)) saveConfig(config);
+
   if (!config.strategies || config.strategies.length === 0) {
     logMessage("No active strategies found.", "SYSTEM");
     return false;
@@ -75,50 +80,35 @@ function startBot() {
   config.strategies.forEach(strat => {
     if (strat.active === false) return;
 
-    const [crypto, fiat] = strat.pair.split('_');
-    const coinGeckoId = COIN_MAPPING[crypto];
+    const activeStrat = buildActiveStrat(config, strat);
+    const fiat = activeStrat.fiat;
 
-    const activeStrat = {
-      ...strat, 
-      coinGeckoId, 
-      fiat, 
-      minOrder: (fiat === 'EUR' ? 2 : 50),
-      settings: {
-          daysAverage: config.settings?.daysAverage || 3,
-          dipPercentage: strat.dipPercentage
-      }
-    };
-
-    const buyRule = new schedule.RecurrenceRule();
-    const checkRule = new schedule.RecurrenceRule();
-
-    // NASTAVENÍ NÁKUPU (H:00)
-    buyRule.hour = strat.runHour; 
-    buyRule.minute = 0;
-
-    // NASTAVENÍ KONTROLY (H-1 : 55) -> Téměř 24h trpělivost
-    checkRule.hour = (strat.runHour === 0) ? 23 : strat.runHour - 1; 
-    checkRule.minute = 55;
-
-    if (strat.frequency === 'weekly') {
-        buyRule.dayOfWeek = strat.runDay;
-        // Kontrola proběhne těsně před dalším týdenním nákupem
-        checkRule.dayOfWeek = strat.runDay; 
-    } else if (strat.frequency === 'monthly') {
-        buyRule.date = strat.runDay;
-        // Kontrola proběhne těsně před dalším měsíčním nákupem
-        checkRule.date = strat.runDay;
-    } else {
-        // Daily: Obě pravidla běží každý den
-        buyRule.dayOfWeek = new schedule.Range(0, 6);
-        checkRule.dayOfWeek = new schedule.Range(0, 6);
+    if (Number(strat.amount) < activeStrat.minOrder) {
+      logMessage(`⚠️ ${strat.pair}: částka ${strat.amount} ${fiat} je pod obvyklým minimem burzy (${activeStrat.minOrder} ${fiat}).`, "WARN");
     }
 
-    scheduledJobs.push(schedule.scheduleJob(buyRule, () => runBuy(activeStrat)));
-    scheduledJobs.push(schedule.scheduleJob(checkRule, () => runCheck(activeStrat)));
-    
-    logMessage(`✅ Scheduled: ${strat.pair} (Buy at ${strat.runHour}:00, Check at ${checkRule.hour}:55)`, "SYSTEM");
+    // Oba joby běží denně a samy si ověří, jestli je jejich den (viz scheduling.js).
+    // Díky tomu funguje i měsíční nákup 29.–31. a kontrola u nákupu o půlnoci.
+    const buyRule = new schedule.RecurrenceRule();
+    buyRule.hour = Number(strat.runHour);
+    buyRule.minute = 0;
+
+    const checkRule = new schedule.RecurrenceRule();
+    checkRule.hour = checkHour(strat.runHour);
+    checkRule.minute = 55;
+
+    scheduledJobs.push(schedule.scheduleJob(buyRule, () => {
+      if (isBuyDay(activeStrat, new Date())) runBuy(activeStrat);
+    }));
+    scheduledJobs.push(schedule.scheduleJob(checkRule, () => {
+      if (isCheckTime(activeStrat, new Date())) runCheck(activeStrat);
+    }));
+
+    logMessage(`✅ Scheduled: ${strat.pair} [${strat.id}] (Buy at ${strat.runHour}:00, Check at ${checkRule.hour}:55 before next buy)`, "SYSTEM");
   });
+
+  // Průběžné ověřování vyplněných limitek pro statistiky (nic neruší ani nekupuje).
+  scheduledJobs.push(schedule.scheduleJob('10,40 * * * *', () => syncOpenOrders()));
   return true;
 }
 
@@ -129,15 +119,10 @@ function stopBot() {
 
 // --- API ---
 
-function readConfig() {
-  if (!fs.existsSync(CONFIG_PATH)) return null;
-  try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch (e) { return null; }
-}
-
-// Soukromý klíč se do prohlížeče nikdy neposílá, jen informace, že je uložený.
 app.get('/api/config', (req, res) => {
-  const config = readConfig();
+  const config = getConfig();
   if (!config) return res.json({ error: "Config not found" });
+  // Privátní klíč nikdy neposíláme do prohlížeče, jen informaci, že je uložený.
   const { privateKey, ...api } = config.api || {};
   res.json({ ...config, api: { ...api, hasPrivateKey: Boolean(privateKey) } });
 });
@@ -151,14 +136,10 @@ app.post('/api/config', (req, res) => {
     const api = { ...(body.api || {}) };
     delete api.hasPrivateKey;
     // Prázdné pole pro soukromý klíč = ponechat dosavadní uložený klíč
-    if (!api.privateKey) {
-      const existing = readConfig();
-      api.privateKey = existing?.api?.privateKey || '';
-    }
-    const newConfig = { ...body, api };
-    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(newConfig, null, 2), { mode: 0o600 });
-    fs.chmodSync(CONFIG_PATH, 0o600);
+    if (!api.privateKey) api.privateKey = getConfig()?.api?.privateKey || '';
+    const config = { ...body, api };
+    ensureStrategyIds(config);
+    saveConfig(config);
     logMessage('Configuration updated via Web UI', "WEB");
     startBot();
     res.json({ success: true });
@@ -173,12 +154,8 @@ app.post('/api/restart', (req, res) => {
 });
 
 app.get('/api/logs', (req, res) => {
-  const logPath = path.join(__dirname, 'bot.log');
-  if (fs.existsSync(logPath)) res.send(fs.readFileSync(logPath, 'utf8').trim().split('\n').slice(-100).join('\n'));
-  else res.send("No logs available.");
+  res.send(tailLog(100) ?? "No logs available.");
 });
-
-// Upravit endpoint /api/stats v server.js
 
 async function getEurRate() {
     let eurRate = 25.3; // Fallback
@@ -201,7 +178,8 @@ app.get('/api/stats', async (req, res) => {
     const range = req.query.range || 'all';
     const targetCurrency = (req.query.currency || 'czk').toUpperCase();
 
-    const history = getHistory();
+    // Jen opravdu vyplněné obchody (nevyplněné / zrušené limitky se nepočítají).
+    const history = getHistorySafe().filter(isFilledTrade);
     if (history.length === 0) return res.json({ labels: [], datasets: [] });
 
     // Zjistit kurz EUR/CZK přes BTC křížový kurz
@@ -260,23 +238,26 @@ app.get('/api/stats', async (req, res) => {
 
 app.get('/api/portfolio', async (req, res) => {
     const target = (req.query.currency || 'czk').toLowerCase(); 
-    const history = getHistory();
+    const allHistory = getHistorySafe();
+    const history = allHistory.filter(isFilledTrade);
     const eurRate = await getEurRate();
-
-    let botStats = { invested: 0, saved: 0, tradeCount: history.length };
-    
-    history.forEach(t => { 
+    const toTarget = (t, value) => {
         const isEurTrade = t.pair.endsWith('_EUR');
-        const amount = Number(t.amountFiat);
-        const saved = Number(t.savings || 0);
+        if (target === 'czk') return isEurTrade ? value * eurRate : value;
+        return isEurTrade ? value : value / eurRate;
+    };
 
-        if (target === 'czk') {
-            botStats.invested += isEurTrade ? amount * eurRate : amount;
-            botStats.saved += isEurTrade ? saved * eurRate : saved;
-        } else { // target EUR
-            botStats.invested += isEurTrade ? amount : amount / eurRate;
-            botStats.saved += isEurTrade ? saved : saved / eurRate;
-        }
+    let botStats = { invested: 0, saved: 0, tradeCount: history.length, pending: 0, pendingCount: 0 };
+
+    // Limitky, které ještě čekají na vyplnění
+    allHistory.filter(t => t.status === 'open').forEach(t => {
+        botStats.pending += toTarget(t, Number(t.amountFiat));
+        botStats.pendingCount++;
+    });
+
+    history.forEach(t => {
+        botStats.invested += toTarget(t, Number(t.amountFiat));
+        botStats.saved += toTarget(t, Number(t.savings || 0));
     });
 
     const balances = await coinmateApiCall('balances');
@@ -317,4 +298,8 @@ app.listen(PORT, () => {
     console.warn('⚠️  DASHBOARD_PASSWORD není nastavené: dashboard je přístupný komukoli v síti bez hesla.');
   }
   startBot();
+  // Na pozadí: dohledat stav starých záznamů v historii, pak ověřit otevřené limitky.
+  reconcileHistory()
+    .then(() => syncOpenOrders())
+    .catch(e => logMessage(`Reconcile error: ${e.message}`, 'ERROR'));
 });
