@@ -10,3 +10,6 @@ services:
       - ./bot_logs:/app/logs
     environment:
       - TZ=Europe/Prague
+      # Heslo k dashboardu, načte se ze souboru .env (viz .env.example)
+      - DASHBOARD_USER=${DASHBOARD_USER:-admin}
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-}

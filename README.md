@@ -24,10 +24,11 @@ Potřebujete pouze **Docker**. Bot uvnitř běží na portu 3000, ven ho mapujem
 ```bash
 git clone https://github.com/marekjungwirth/coinmate-dca-bot.git
 cd coinmate-dca-bot
+cp .env.example .env        # nastavte DASHBOARD_PASSWORD
 docker compose up -d
 ```
 
-Otevřete dashboard v prohlížeči: **`http://IP-VAŠEHO-ZAŘÍZENÍ:8085`**
+Otevřete dashboard v prohlížeči: **`http://IP-VAŠEHO-ZAŘÍZENÍ:8085`** a přihlaste se jménem a heslem z `.env`.
 
 *Pokud vám port 8085 nevyhovuje, změňte ho v `docker-compose.yml` v sekci `ports`, např. na `"3000:3000"`.*
 
@@ -65,7 +66,7 @@ S nainstalovaným Node.js (v18+):
 
 ```bash
 npm install
-node server.js
+DASHBOARD_PASSWORD='vase-heslo' node server.js
 ```
 
 Dashboard poběží na **`http://localhost:3000`**.
@@ -74,7 +75,9 @@ Dashboard poběží na **`http://localhost:3000`**.
 
 * API klíče jsou uloženy **pouze u vás** v souboru `data/config.json` (složka `data/` je v `.gitignore`).
 * Aplikace komunikuje napřímo s Coinmate API, žádný prostředník.
-* Dashboard nemá přihlášení: nevystavujte port 8085 do internetu, používejte ho jen v domácí síti nebo přes VPN.
+* Soukromý klíč se po uložení **už nikdy neposílá zpět do prohlížeče**. Pole zůstane prázdné; když ho necháte prázdné, zůstane uložený klíč beze změny.
+* Dashboard chrání heslo (HTTP Basic auth) z proměnné `DASHBOARD_PASSWORD`. Bez ní je dashboard přístupný bez hesla a bot při startu varuje.
+* Basic auth posílá heslo bez šifrování, pokud nepoužíváte HTTPS. Port 8085 proto nevystavujte do internetu, používejte ho jen v domácí síti nebo přes VPN.
 
 ## Licence a upozornění
 
@@ -102,10 +105,11 @@ All you need is **Docker**. Inside the container the bot listens on port 3000, w
 ```bash
 git clone https://github.com/marekjungwirth/coinmate-dca-bot.git
 cd coinmate-dca-bot
+cp .env.example .env        # set DASHBOARD_PASSWORD
 docker compose up -d
 ```
 
-Open the dashboard in your browser: **`http://YOUR-DEVICE-IP:8085`**
+Open the dashboard in your browser: **`http://YOUR-DEVICE-IP:8085`** and log in with the user name and password from `.env`.
 
 *To use a different port, change the `ports` section in `docker-compose.yml`, e.g. to `"3000:3000"`.*
 
@@ -145,7 +149,7 @@ With Node.js (v18+) installed:
 
 ```bash
 npm install
-node server.js
+DASHBOARD_PASSWORD='your-password' node server.js
 ```
 
 The dashboard runs at **`http://localhost:3000`**.
@@ -154,7 +158,9 @@ The dashboard runs at **`http://localhost:3000`**.
 
 * API keys are stored **only on your machine**, in `data/config.json` (the `data/` folder is in `.gitignore`).
 * The app talks to the Coinmate API directly, with no middleman.
-* The dashboard has no login: do not expose port 8085 to the internet; use it only on your home network or over a VPN.
+* Once saved, the private key is **never sent back to the browser**. The field stays empty; leaving it empty keeps the stored key unchanged.
+* The dashboard is protected by a password (HTTP Basic auth) from the `DASHBOARD_PASSWORD` variable. Without it the dashboard is open and the bot prints a warning at startup.
+* Basic auth sends the password unencrypted unless you use HTTPS. So do not expose port 8085 to the internet; use it only on your home network or over a VPN.
 
 ## License and disclaimer
 

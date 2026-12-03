@@ -6,9 +6,38 @@ const schedule = require('node-schedule');
 const { runBuy, runCheck } = require('./logic');
 const { logMessage, getHistory, getCurrentPrices, coinmateApiCall } = require('./helpers');
 
+const crypto = require('crypto');
+
 const app = express();
 const PORT = 3000;
 
+// --- Ochrana dashboardu heslem (HTTP Basic auth) ---
+// Heslo se nastavuje proměnnou prostředí DASHBOARD_PASSWORD (v Dockeru přes soubor .env).
+// Uživatelské jméno je DASHBOARD_USER, výchozí "admin".
+const DASHBOARD_USER = process.env.DASHBOARD_USER || 'admin';
+const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || '';
+
+function safeEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function basicAuth(req, res, next) {
+  if (!DASHBOARD_PASSWORD) return next();
+  const [scheme, encoded] = (req.headers.authorization || '').split(' ');
+  if (scheme === 'Basic' && encoded) {
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+    const sep = decoded.indexOf(':');
+    const user = decoded.slice(0, sep);
+    const pass = decoded.slice(sep + 1);
+    if (sep >= 0 && safeEqual(user, DASHBOARD_USER) && safeEqual(pass, DASHBOARD_PASSWORD)) return next();
+  }
+  res.set('WWW-Authenticate', 'Basic realm="Coinmate DCA Bot", charset="UTF-8"');
+  res.status(401).send('Přihlášení vyžadováno / Authentication required');
+}
+
+app.use(basicAuth);
 app.use(bodyParser.json());
 app.use(express.static('public'));
 
@@ -100,14 +129,36 @@ function stopBot() {
 
 // --- API ---
 
+function readConfig() {
+  if (!fs.existsSync(CONFIG_PATH)) return null;
+  try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch (e) { return null; }
+}
+
+// Soukromý klíč se do prohlížeče nikdy neposílá, jen informace, že je uložený.
 app.get('/api/config', (req, res) => {
-  if (!fs.existsSync(CONFIG_PATH)) return res.json({ error: "Config not found" });
-  res.json(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')));
+  const config = readConfig();
+  if (!config) return res.json({ error: "Config not found" });
+  const { privateKey, ...api } = config.api || {};
+  res.json({ ...config, api: { ...api, hasPrivateKey: Boolean(privateKey) } });
 });
 
 app.post('/api/config', (req, res) => {
   try {
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(req.body, null, 2));
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return res.status(400).json({ success: false, message: 'Invalid configuration' });
+    }
+    const api = { ...(body.api || {}) };
+    delete api.hasPrivateKey;
+    // Prázdné pole pro soukromý klíč = ponechat dosavadní uložený klíč
+    if (!api.privateKey) {
+      const existing = readConfig();
+      api.privateKey = existing?.api?.privateKey || '';
+    }
+    const newConfig = { ...body, api };
+    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(newConfig, null, 2), { mode: 0o600 });
+    fs.chmodSync(CONFIG_PATH, 0o600);
     logMessage('Configuration updated via Web UI', "WEB");
     startBot();
     res.json({ success: true });
@@ -260,4 +311,10 @@ app.get('/api/portfolio', async (req, res) => {
     res.json({ botStats, totalValue, currency: target.toUpperCase() });
 });
 
-app.listen(PORT, () => { console.log(`🚀 DASHBOARD: http://localhost:${PORT}`); startBot(); });
+app.listen(PORT, () => {
+  console.log(`🚀 DASHBOARD: http://localhost:${PORT}`);
+  if (!DASHBOARD_PASSWORD) {
+    console.warn('⚠️  DASHBOARD_PASSWORD není nastavené: dashboard je přístupný komukoli v síti bez hesla.');
+  }
+  startBot();
+});
