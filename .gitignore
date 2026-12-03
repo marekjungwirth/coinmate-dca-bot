@@ -1,7 +1,19 @@
+# Závislosti / Dependencies
 node_modules/
-.DS_Store
+
+# Tajné klíče a lokální konfigurace / Secrets and local config
 .env
+config.js
 data/
-bot.log
+
+# Stav a logy / State and logs
 bot_state.json
+bot_logs/
+logs/
 *.log
+
+# Diagnostické skripty / Local debug scripts
+debug_keys.js
+
+# macOS
+.DS_Store
