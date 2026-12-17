@@ -323,20 +323,65 @@ function parseOrderId(res) {
     return isNaN(res) ? null : res;
 }
 
+// Poplatek burzy jako podíl (0.004 = 0,4 %). Když ho burza nevrátí, počítáme opatrně s 0,6 %.
+const FALLBACK_FEE_RATE = 0.006;
+async function getFeeRate(pair, kind) {
+    const fees = await helpers.coinmateApiCall('traderFees', { currencyPair: pair }, { quiet: true });
+    const pct = Number(fees?.[kind]);
+    return Number.isFinite(pct) && pct >= 0 ? pct / 100 : FALLBACK_FEE_RATE;
+}
+
+// Volné prostředky ve fiatu na burze, nebo null když se nepodaří zjistit.
+async function getAvailableFiat(fiat) {
+    const balances = await helpers.coinmateApiCall('balances', {}, { quiet: true });
+    const available = Number(balances?.[fiat]?.available);
+    return Number.isFinite(available) ? available : null;
+}
+
+const floorTo = (n, decimals) => {
+    const f = 10 ** decimals;
+    return Math.floor(n * f + 1e-9) / f;
+};
+
+// Kolik fiatu bot smí utratit: nastavená částka, ale nejvýš to, co je na účtu volné.
+// Vrací null, když je to pod minimem burzy (objednávka by stejně selhala).
+async function resolveBudget(strat, wanted, label) {
+    let budget = Number(wanted);
+    const available = await getAvailableFiat(strat.fiat || strat.pair.split('_')[1]);
+    if (available != null && available < budget) {
+        logMessage(`⚠️ [${strat.pair}] Na účtu je jen ${round2(available)} ${strat.fiat || ''}, ${label} snižuji z ${budget} na ${floorTo(available, 2)}.`, "WARN");
+        budget = floorTo(available, 2);
+    }
+    const min = strat.minOrder || 0;
+    if (!(budget > 0) || budget < min) {
+        logMessage(`❌ [${strat.pair}] Nedostatek prostředků (volných ${available != null ? round2(available) : '?'}), ${label} se nezadává. Doplň účet!`, "ERROR");
+        return null;
+    }
+    return budget;
+}
+
+// amountFiat = celková útrata VČETNĚ poplatku (stejně jako u buyInstant).
 async function placeLimitOrder(strat, price, type, referenceMarketPrice) {
-    const amountFiat = Number(strat.amount);
     const rounding = PAIR_SETTINGS[strat.pair] || { price: 2, amount: 4 };
-    const amountCrypto = (amountFiat / price).toFixed(rounding.amount);
     const cleanPrice = Number(price).toFixed(rounding.price);
+
+    if (isDryRun()) {
+        const amountCrypto = (Number(strat.amount) / price).toFixed(rounding.amount);
+        logMessage(`🧪 [DRY RUN] [${strat.pair}] Zadal bych limitku: ~${amountCrypto} za ${cleanPrice} (${strat.amount} ${strat.fiat || ''} vč. poplatku).`, "TRADE");
+        return;
+    }
+
+    const amountFiat = await resolveBudget(strat, strat.amount, 'limitku');
+    if (amountFiat == null) return;
+
+    // Okamžitá limitka za market cenu bere likviditu → taker poplatek, jinak maker.
+    const feeRate = await getFeeRate(strat.pair, type === 'market' ? 'taker' : 'maker');
+    const amountCrypto = floorTo(amountFiat / (1 + feeRate) / Number(cleanPrice), rounding.amount).toFixed(rounding.amount);
+    const netFiat = Number(amountCrypto) * Number(cleanPrice);
 
     let savings = 0;
     if (referenceMarketPrice && price < referenceMarketPrice) {
-        savings = amountFiat * ((referenceMarketPrice / price) - 1);
-    }
-
-    if (isDryRun()) {
-        logMessage(`🧪 [DRY RUN] [${strat.pair}] Zadal bych limitku: ${amountCrypto} za ${cleanPrice} (${amountFiat} ${strat.fiat || ''}).`, "TRADE");
-        return;
+        savings = netFiat * ((referenceMarketPrice / price) - 1);
     }
 
     const res = await helpers.coinmateApiCall('buyLimit', {
@@ -347,7 +392,7 @@ async function placeLimitOrder(strat, price, type, referenceMarketPrice) {
     const orderId = parseOrderId(res);
 
     if (orderId == null) {
-        logMessage(`❌ [${strat.pair}] Chyba při zadávání Limitky: ${JSON.stringify(res)}`, "ERROR");
+        logMessage(`❌ [${strat.pair}] Chyba při zadávání Limitky (${amountCrypto} za ${cleanPrice}), podrobnosti v předchozí chybě API.`, "ERROR");
         return;
     }
 
@@ -361,6 +406,7 @@ async function placeLimitOrder(strat, price, type, referenceMarketPrice) {
         price: Number(cleanPrice),
         amountFiat,
         amountCrypto: Number(amountCrypto),
+        feeRate,
         savings: Number(savings.toFixed(2)),
         status: 'open'
     });
@@ -368,11 +414,14 @@ async function placeLimitOrder(strat, price, type, referenceMarketPrice) {
     if (type === "market") {
         logMessage(`✅ [${strat.pair}] Okamžitý nákup (Limitka za market cenu) ID ${orderId}.`, "TRADE");
     } else {
-        logMessage(`✅ [${strat.pair}] Limitka za ${cleanPrice} zadána (ID ${orderId}). Teoretická úspora: ${Math.round(savings)} ${strat.fiat || 'CZK'}`, "TRADE");
+        logMessage(`✅ [${strat.pair}] Limitka za ${cleanPrice} zadána (ID ${orderId}, ${amountCrypto}, max. ${amountFiat} vč. poplatku). Teoretická úspora: ${Math.round(savings)} ${strat.fiat || 'CZK'}`, "TRADE");
     }
 }
 
-async function placeMarketBuy(strat, amountFiat, replacesOrderId) {
+async function placeMarketBuy(strat, wantedFiat, replacesOrderId) {
+    const amountFiat = await resolveBudget(strat, wantedFiat, 'market nákup');
+    if (amountFiat == null) return;
+
     const res = await helpers.coinmateApiCall('buyInstant', { total: amountFiat, currencyPair: strat.pair });
     const orderId = parseOrderId(res);
 
@@ -435,5 +484,5 @@ async function getMarketFill(strat, orderId, amountFiat) {
 module.exports = {
     runBuy, runCheck, syncOpenOrders, reconcileHistory,
     // pro testy
-    settleOrder, isOwnedPendingOrder, parseOrderId
+    settleOrder, isOwnedPendingOrder, parseOrderId, placeLimitOrder, placeMarketBuy
 };

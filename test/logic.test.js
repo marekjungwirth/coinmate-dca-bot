@@ -154,3 +154,49 @@ test('reconcileHistory: doplní status starým záznamům', async () => {
   assert.strictEqual(byId[4].status, undefined);
   assert.strictEqual(byId[4].reconcileAttempts, 1);
 });
+
+test('placeLimitOrder: poplatek se vejde do nastavené částky', async () => {
+  resetHistory([]);
+  const calls = mockExchange({
+    balances: { CZK: { available: 5000 } },
+    traderFees: { maker: 0.4, taker: 0.6 },
+    buyLimit: 123
+  });
+  await logic.placeLimitOrder(STRAT_A, 1000000, 'limit', 1010000);
+  const buy = calls.find(c => c.endpoint === 'buyLimit');
+  assert.strictEqual(buy.params.amount, '0.00099601');
+  const total = Number(buy.params.amount) * 1000000 * 1.004;
+  assert.ok(total <= 1000, `celkem ${total} vč. poplatku`);
+  assert.strictEqual(helpers.getHistory()[0].amountFiat, 1000);
+});
+
+test('placeLimitOrder: při nedostatku peněz koupí za to, co je volné', async () => {
+  resetHistory([]);
+  const calls = mockExchange({
+    balances: { CZK: { available: 968.5 } },
+    traderFees: { maker: 0.4, taker: 0.6 },
+    buyLimit: 124
+  });
+  await logic.placeLimitOrder(STRAT_A, 1000000, 'limit', 1010000);
+  const buy = calls.find(c => c.endpoint === 'buyLimit');
+  assert.ok(Number(buy.params.amount) * 1000000 * 1.004 <= 968.5);
+  assert.strictEqual(helpers.getHistory()[0].amountFiat, 968.5);
+});
+
+test('placeLimitOrder: pod minimem burzy nic nezadává', async () => {
+  resetHistory([]);
+  const calls = mockExchange({ balances: { CZK: { available: 30 } }, traderFees: { maker: 0.4 }, buyLimit: 125 });
+  await logic.placeLimitOrder(STRAT_A, 1000000, 'limit', 1010000);
+  assert.strictEqual(calls.filter(c => c.endpoint === 'buyLimit').length, 0);
+});
+
+test('placeMarketBuy: autofallout nepřekročí volné prostředky', async () => {
+  resetHistory([]);
+  const calls = mockExchange({
+    balances: { CZK: { available: 700 } },
+    buyInstant: 126,
+    tradeHistory: [{ orderId: 126, amount: 0.0007, price: 1000000, fee: 4.2 }]
+  });
+  await logic.placeMarketBuy(STRAT_A, 1000, 11);
+  assert.strictEqual(calls.find(c => c.endpoint === 'buyInstant').params.total, 700);
+});
